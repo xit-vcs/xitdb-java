@@ -76,6 +76,9 @@ public class Database {
     public static final BigInteger BIG_MASK = BigInteger.valueOf(MASK);
     public static final int INDEX_BLOCK_SIZE = Slot.length * SLOT_COUNT;
     public static final int MAX_BRANCH_LENGTH = 16;
+    // a b-tree's height is at most log2 of a 64-bit size = 64, given the
+    // minimum fan-out of 2
+    public static final int MAX_BTREE_DEPTH = 64;
 
     // b-tree (backs the linked_array_list, and the sorted_map/sorted_set)
     public static final int BTREE_SLOT_COUNT = SLOT_COUNT; // max entries per leaf / children per branch
@@ -1319,7 +1322,7 @@ public class Database {
                 return db.readSlotPointer(writeMode, path, pathI + 1, finalSlotPtr, frozenAt);
             } else {
                 // path-copy down to the value slot so the write is persistent
-                var writeSlot = db.btreeGetForWrite(header.rootPtr(), rank, frozenAt);
+                var writeSlot = db.btreeGetForWrite(header.rootPtr(), rank, frozenAt, 0);
                 // update the header before callbacks can freeze it
                 if (writeSlot.nodePtr() != header.rootPtr()) {
                     var writer = db.core.writer();
@@ -1345,7 +1348,7 @@ public class Database {
             reader.readFully(headerBytes);
             var header = BTreeHeader.fromBytes(headerBytes);
 
-            var result = db.btreeInsert(header.rootPtr(), header.size(), frozenAt);
+            var result = db.btreeInsert(header.rootPtr(), header.size(), frozenAt, 0);
             var newRootPtr = db.btreeGrowRoot(result);
 
             // update the header before filling in the value, so that a failure in
@@ -1379,8 +1382,8 @@ public class Database {
             }
 
             // slice = drop [0, offset) then keep [0, size) of what's left
-            var afterOffset = db.btreeSplit(header.rootPtr(), this.offset());
-            var sliced = db.btreeSplit(afterOffset.right(), this.size());
+            var afterOffset = db.btreeSplit(header.rootPtr(), this.offset(), 0);
+            var sliced = db.btreeSplit(afterOffset.right(), this.size(), 0);
             var newRootPtr = sliced.left();
 
             // update the header before recursing into the rest of the path, so that
@@ -1450,7 +1453,7 @@ public class Database {
             }
             var rank = index < 0 ? header.size() - Math.abs(index) : index;
 
-            var result = db.btreeInsert(header.rootPtr(), rank, frozenAt);
+            var result = db.btreeInsert(header.rootPtr(), rank, frozenAt, 0);
             var newRootPtr = db.btreeGrowRoot(result);
 
             // update the header before filling in the value, so that a failure in
@@ -1487,7 +1490,7 @@ public class Database {
             if (header.size() == 1) {
                 newRootPtr = db.btreeNewRoot();
             } else {
-                var root = db.btreeRemove(header.rootPtr(), rank, frozenAt);
+                var root = db.btreeRemove(header.rootPtr(), rank, frozenAt, 0);
                 newRootPtr = db.btreeWriteNode(root, header.rootPtr(), frozenAt);
                 // a root left with one child is replaced by it
                 while (root.kind == BTreeNodeKind.BRANCH && root.num == 1) {
@@ -1719,7 +1722,7 @@ public class Database {
             } else {
                 // only a set that is just touching the key can leave out the value
                 var keyOnly = slotPtr.slot().tag() == Tag.SORTED_SET && this.target() instanceof SortedMapGetKey;
-                var result = db.sortedPut(header.rootPtr(), key, keyOnly, frozenAt);
+                var result = db.sortedPut(header.rootPtr(), key, keyOnly, frozenAt, 0);
                 var newRootPtr = db.sortedGrowRoot(result);
 
                 // update the header before filling in the value, so that a failure in
@@ -1782,7 +1785,7 @@ public class Database {
             reader.readFully(headerBytes);
             var header = BTreeHeader.fromBytes(headerBytes);
 
-            var result = db.sortedRemove(header.rootPtr(), this.key(), frozenAt);
+            var result = db.sortedRemove(header.rootPtr(), this.key(), frozenAt, 0);
             if (!result.found()) throw new KeyNotFoundException();
 
             var writer = db.core.writer();
@@ -1942,6 +1945,7 @@ public class Database {
     public static class UnexpectedWriterPositionException extends DatabaseException {}
     public static class MaxShiftExceededException extends DatabaseException {}
     public static class InvalidBTreeNodeException extends DatabaseException {}
+    public static class IteratorStackOverflowException extends DatabaseException {}
     public static class InvalidBTreeNodeKindException extends DatabaseException {}
     public static class InvalidRangeException extends DatabaseException {}
     public static class TargetNotEmptyException extends DatabaseException {}
@@ -2291,7 +2295,7 @@ public class Database {
         long length = this.core.length();
         var nodePtr = rootPtr;
         var rem = rank;
-        while (true) {
+        for (int depth = 0; depth < MAX_BTREE_DEPTH; depth++) {
             // a leaf may be at the end of the db, so there may not be a whole
             // branch's worth of bytes to read
             int size = (int) Math.min(branchBlockSize, length - nodePtr);
@@ -2326,11 +2330,13 @@ public class Database {
             if (kind == BTreeNodeKind.LEAF) return new SlotPointer(nodePtr + slotPos, slot);
             nodePtr = slot.value();
         }
+        throw new InvalidBTreeNodeException();
     }
 
     // insert a placeholder slot at `rank` within the subtree at nodePtr, writing new
     // nodes along the path. the caller fills in the value at the returned valuePosition.
-    private BTreeInsertResult btreeInsert(long nodePtr, long rank, long frozenAt) throws IOException {
+    private BTreeInsertResult btreeInsert(long nodePtr, long rank, long frozenAt, int depth) throws IOException {
+        if (depth >= MAX_BTREE_DEPTH) throw new InvalidBTreeNodeException();
         var node = readBTreeNode(nodePtr);
         switch (node.kind) {
             case LEAF -> {
@@ -2375,7 +2381,7 @@ public class Database {
                     rem -= node.counts[i];
                     i++;
                 }
-                var child = btreeInsert(node.children[i].value(), rem, frozenAt);
+                var child = btreeInsert(node.children[i].value(), rem, frozenAt, depth + 1);
 
                 // rebuild this branch with the (possibly split) child
                 var children = new Slot[BTREE_SLOT_COUNT + 1];
@@ -2431,7 +2437,8 @@ public class Database {
     // that belong to a past transaction. the element count is unchanged, so when the
     // whole path is already this-transaction nothing is rewritten and the caller
     // writes straight into the existing leaf.
-    private BTreeWriteSlot btreeGetForWrite(long nodePtr, long rank, long frozenAt) throws IOException {
+    private BTreeWriteSlot btreeGetForWrite(long nodePtr, long rank, long frozenAt, int depth) throws IOException {
+        if (depth >= MAX_BTREE_DEPTH) throw new InvalidBTreeNodeException();
         var node = readBTreeNode(nodePtr);
         switch (node.kind) {
             case LEAF -> {
@@ -2446,7 +2453,7 @@ public class Database {
                     rem -= node.counts[i];
                     i++;
                 }
-                var child = btreeGetForWrite(node.children[i].value(), rem, frozenAt);
+                var child = btreeGetForWrite(node.children[i].value(), rem, frozenAt, depth + 1);
                 // if the child stayed put, this branch is unchanged too
                 if (child.nodePtr() == node.children[i].value()) {
                     return new BTreeWriteSlot(nodePtr, child.valuePosition(), child.slot());
@@ -2463,7 +2470,8 @@ public class Database {
     // node left behind for the caller to write. an emptied child is dropped and a
     // child left under half full is merged with a neighbor it fits with, so every
     // leaf stays at the same depth.
-    private BTreeNode btreeRemove(long nodePtr, long rank, long frozenAt) throws IOException {
+    private BTreeNode btreeRemove(long nodePtr, long rank, long frozenAt, int depth) throws IOException {
+        if (depth >= MAX_BTREE_DEPTH) throw new InvalidBTreeNodeException();
         var node = readBTreeNode(nodePtr);
         switch (node.kind) {
             case LEAF -> {
@@ -2481,7 +2489,7 @@ public class Database {
                     i++;
                 }
                 var childPtr = node.children[i].value();
-                var child = btreeRemove(childPtr, rem, frozenAt);
+                var child = btreeRemove(childPtr, rem, frozenAt, depth + 1);
                 if (child.num == 0) {
                     btreeDropChild(node, i);
                     return node;
@@ -2533,12 +2541,13 @@ public class Database {
     private int btreeHeight(long rootPtr) throws IOException {
         var ptr = rootPtr;
         int height = 0;
-        while (true) {
+        for (int depth = 0; depth < MAX_BTREE_DEPTH; depth++) {
             var node = readBTreeNode(ptr);
             if (node.kind == BTreeNodeKind.LEAF) return height;
             height++;
             ptr = node.children[0].value();
         }
+        throw new InvalidBTreeNodeException();
     }
 
     private long btreeMakeRoot(BTreeJoinResult result) throws IOException {
@@ -2686,7 +2695,8 @@ public class Database {
         return btreeAssembleBranch(subChildren, subCounts, len).nodePtr();
     }
 
-    private BTreeSplitResult btreeSplit(long rootPtr, long rank) throws IOException {
+    private BTreeSplitResult btreeSplit(long rootPtr, long rank, int depth) throws IOException {
+        if (depth >= MAX_BTREE_DEPTH) throw new InvalidBTreeNodeException();
         var node = readBTreeNode(rootPtr);
         switch (node.kind) {
             case LEAF -> {
@@ -2705,7 +2715,7 @@ public class Database {
                     rem -= node.counts[i];
                     i++;
                 }
-                var child = btreeSplit(node.children[i].value(), rem);
+                var child = btreeSplit(node.children[i].value(), rem, depth + 1);
                 var leftSub = btreeSubtree(node.children, node.counts, 0, i);
                 var rightSub = btreeSubtree(node.children, node.counts, i + 1, node.num - (i + 1));
                 return new BTreeSplitResult(btreeJoin(leftSub, child.left()), btreeJoin(child.right(), rightSub));
@@ -3037,7 +3047,7 @@ public class Database {
     // descend by key to the matching leaf entry, or null
     private Slot sortedGet(long rootPtr, byte[] key) throws IOException {
         var nodePtr = rootPtr;
-        while (true) {
+        for (int depth = 0; depth < MAX_BTREE_DEPTH; depth++) {
             var node = readSortedNode(nodePtr);
             switch (node.kind) {
                 case LEAF -> {
@@ -3051,13 +3061,14 @@ public class Database {
                 }
             }
         }
+        throw new InvalidBTreeNodeException();
     }
 
     // number of keys strictly less than key (the inverse of getByIndex)
     long sortedRank(long rootPtr, byte[] key) throws IOException {
         var nodePtr = rootPtr;
         long rank = 0;
-        while (true) {
+        for (int depth = 0; depth < MAX_BTREE_DEPTH; depth++) {
             var node = readSortedNode(nodePtr);
             switch (node.kind) {
                 case LEAF -> {
@@ -3070,6 +3081,7 @@ public class Database {
                 }
             }
         }
+        throw new InvalidBTreeNodeException();
     }
 
     // write a byte key as a short_bytes (inline, <=8 bytes, no interior zero) or
@@ -3104,7 +3116,8 @@ public class Database {
     // value of the returned entry, unless keyOnly is true. in that case, a new key
     // is stored as a key-only entry, and an existing entry is left alone. otherwise,
     // the returned entry is a key-value pair with a writeable value.
-    private SortedInsertResult sortedPut(long nodePtr, byte[] key, boolean keyOnly, long frozenAt) throws IOException {
+    private SortedInsertResult sortedPut(long nodePtr, byte[] key, boolean keyOnly, long frozenAt, int depth) throws IOException {
+        if (depth >= MAX_BTREE_DEPTH) throw new InvalidBTreeNodeException();
         var node = readSortedNode(nodePtr);
         switch (node.kind) {
             case LEAF -> {
@@ -3161,7 +3174,7 @@ public class Database {
             }
             case BRANCH -> {
                 int i = sortedBranchSearch(node, key);
-                var child = sortedPut(node.children[i].value(), key, keyOnly, frozenAt);
+                var child = sortedPut(node.children[i].value(), key, keyOnly, frozenAt, depth + 1);
                 // nothing below changed, so don't copy this node for no reason
                 if (!child.added() && child.nodePtr() == node.children[i].value()) {
                     return new SortedInsertResult(nodePtr, node.subtreeCount(), child.entry(), false, null);
@@ -3222,7 +3235,8 @@ public class Database {
 
     // remove key from the subtree at nodePtr, path-copying nodes and decrementing
     // counts. an emptied leaf is left in place (see SortedRemoveResult).
-    private SortedRemoveResult sortedRemove(long nodePtr, byte[] key, long frozenAt) throws IOException {
+    private SortedRemoveResult sortedRemove(long nodePtr, byte[] key, long frozenAt, int depth) throws IOException {
+        if (depth >= MAX_BTREE_DEPTH) throw new InvalidBTreeNodeException();
         var node = readSortedNode(nodePtr);
         switch (node.kind) {
             case LEAF -> {
@@ -3238,7 +3252,7 @@ public class Database {
             }
             case BRANCH -> {
                 int i = sortedBranchSearch(node, key);
-                var child = sortedRemove(node.children[i].value(), key, frozenAt);
+                var child = sortedRemove(node.children[i].value(), key, frozenAt, depth + 1);
                 if (!child.found()) return new SortedRemoveResult(nodePtr, false);
 
                 var branch = node;

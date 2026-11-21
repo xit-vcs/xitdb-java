@@ -498,7 +498,7 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
             var stack = new Stack<Level>();
             var nodePtr = rootPtr;
             var rem = startIndex;
-            while (true) {
+            for (int depth = 0; depth < Database.MAX_BTREE_DEPTH; depth++) {
                 var node = cursor.db.readSortedNode(nodePtr);
                 var position = nodePtr + Database.BTREE_NODE_HEADER_SIZE;
                 switch (node.kind) {
@@ -515,6 +515,7 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
                     }
                 }
             }
+            throw new Database.InvalidBTreeNodeException();
         }
 
         // descend the array-list radix trie to startIndex, pushing one Level per
@@ -542,7 +543,7 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
             var stack = new Stack<Level>();
             var nodePtr = rootPtr;
             var rem = startIndex;
-            while (true) {
+            for (int depth = 0; depth < Database.MAX_BTREE_DEPTH; depth++) {
                 var node = cursor.db.readBTreeNode(nodePtr);
                 var position = nodePtr + Database.BTREE_NODE_HEADER_SIZE;
                 switch (node.kind) {
@@ -559,6 +560,7 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
                     }
                 }
             }
+            throw new Database.InvalidBTreeNodeException();
         }
 
         private static record SortedStackResult(Stack<Level> stack, long before) {}
@@ -567,7 +569,7 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
             var stack = new Stack<Level>();
             var nodePtr = rootPtr;
             long before = 0;
-            while (true) {
+            for (int depth = 0; depth < Database.MAX_BTREE_DEPTH; depth++) {
                 var node = cursor.db.readSortedNode(nodePtr);
                 var position = nodePtr + Database.BTREE_NODE_HEADER_SIZE;
                 switch (node.kind) {
@@ -585,6 +587,7 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
                     }
                 }
             }
+            throw new Database.InvalidBTreeNodeException();
         }
 
         public Iterator(ReadCursor unresolvedCursor) throws IOException {
@@ -729,6 +732,12 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
                 } else {
                     var nextSlot = level.block[level.index];
                     if (nextSlot.tag() == Tag.INDEX) {
+                        // the iterator pushes one stack level per tree level. the deepest
+                        // iterable structure is the hash trie (hashSize*8/BIT_COUNT levels)
+                        // or a b-tree; the array list's radix trie is shallower than both.
+                        if (this.stack.size() >= Math.max(this.cursor.db.header.hashSize() * 8 / Database.BIT_COUNT, Database.MAX_BTREE_DEPTH)) {
+                            throw new Database.IteratorStackOverflowException();
+                        }
                         // nodeOffset skips a b-tree node's kind+num header
                         var nextPos = nextSlot.value() + nodeOffset;
                         stack.add(new Level(nextPos, readSlotBlock(this.cursor, nextPos), (byte)0));
