@@ -666,15 +666,17 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
                     }
                     case ARRAY_LIST -> {
                         if (!hasNext()) return null;
+                        var nextCursor = nextInternal(0);
                         this.index += 1;
-                        return nextInternal(0);
+                        return nextCursor;
                     }
                     case LINKED_ARRAY_LIST, SORTED_MAP, SORTED_SET -> {
                         if (!hasNext()) return null;
-                        this.index += 1;
                         // b-tree nodes have a kind+num header before their slots,
                         // so child pointers are offset by BTREE_NODE_HEADER_SIZE
-                        return nextInternal(Database.BTREE_NODE_HEADER_SIZE);
+                        var nextCursor = nextInternal(Database.BTREE_NODE_HEADER_SIZE);
+                        this.index += 1;
+                        return nextCursor;
                     }
                     case HASH_MAP, HASH_SET, COUNTED_HASH_MAP, COUNTED_HASH_SET -> {
                         if (this.nextCursorMaybe != null) {
@@ -732,12 +734,14 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
                         stack.add(new Level(nextPos, readSlotBlock(this.cursor, nextPos), (byte)0));
                         continue;
                     } else {
-                        this.stack.peek().index += 1;
+                        // level is the top of the stack, so take the position
+                        // before advancing its index
+                        var position = level.position + (level.index * Slot.length);
+                        level.index += 1;
                         // normally a slot that is .none should be skipped because it doesn't
                         // have a value, but if it's set to full, then it is actually a valid
                         // item that should be returned.
                         if (!nextSlot.empty()) {
-                            var position = level.position + (level.index * Slot.length);
                             return new ReadCursor(new SlotPointer(position, nextSlot), this.cursor.db);
                         } else {
                             continue;
