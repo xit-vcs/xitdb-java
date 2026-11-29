@@ -413,7 +413,7 @@ public class Database {
      * constructor), which the next sync replaces.
      */
     public OutputStream openReplicated(long start, long len) throws IOException {
-        if (len < 0) throw new InvalidRangeException();
+        if (start < 0 || len < 0 || start > Long.MAX_VALUE - len) throw new InvalidRangeException();
         if (start == 0) {
             if (len < Header.length) throw new InvalidRangeException();
         } else if (start == committedSize()) {
@@ -450,7 +450,7 @@ public class Database {
                             var header = Header.fromBytes(headers);
                             validateHeader(header);
                             headersEnd = fileSizeStart(header.version()) + 8;
-                            if (len < headersEnd) throw new InvalidRangeException();
+                            if (len < headersEnd + RootTrailer.length) throw new InvalidRangeException();
                         }
                         if (written == headersEnd) {
                             // the bytes are a different database, with its own header
@@ -494,9 +494,10 @@ public class Database {
     private void commitReplicated(long start, long len) throws IOException {
         if (len > 0) {
             // the bytes must end with a trailer. update the root header to match it.
-            readRootTrailer(start + len);
+            var end = start + len;
+            readRootTrailer(end);
             this.core.sync();
-            writeRootHeader();
+            writeRootHeader(end);
             this.core.sync();
         }
     }
@@ -574,7 +575,8 @@ public class Database {
 
     // the trailer that ends at end
     private RootTrailer readRootTrailer(long end) throws IOException {
-        if (end < RootTrailer.length) throw new InvalidDatabaseException();
+        var minimumSize = fileSizeStart(this.header.version()) + 8 + RootTrailer.length;
+        if (end < minimumSize) throw new InvalidDatabaseException();
         var trailerPos = end - RootTrailer.length;
         this.core.seek(trailerPos);
         var bytes = new byte[RootTrailer.length];
@@ -601,12 +603,11 @@ public class Database {
         // never reached disk.
         this.core.sync();
 
-        writeRootHeader();
+        writeRootHeader(trailerPos + RootTrailer.length);
     }
 
-    // points the root header at the trailer that ends the file.
-    private void writeRootHeader() throws IOException {
-        var fileSize = this.core.length();
+    // points the root header at the trailer ending at fileSize.
+    private void writeRootHeader(long fileSize) throws IOException {
         this.core.seek(fileSizeStart(this.header.version()));
         // one 8-byte write, so a concurrent reader never sees part of it
         this.core.writer().write(ByteBuffer.allocate(8).putLong(fileSize).array());

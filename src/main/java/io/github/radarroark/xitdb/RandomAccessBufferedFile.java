@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.util.Arrays;
 
 public class RandomAccessBufferedFile implements DataOutput, DataInput, AutoCloseable {
     public RandomAccessFile file;
@@ -102,13 +103,21 @@ public class RandomAccessBufferedFile implements DataOutput, DataInput, AutoClos
         if (fileLen != null) this.fileLen = Math.max(fileLen, pos + len);
     }
 
-    private void readFromFile(long pos, byte[] buffer, int off, int len) throws IOException {
+    private void readFromFile(long pos, byte[] buffer, int off, int len, boolean zeroFillEof) throws IOException {
         var channel = this.file.getChannel();
         var dst = ByteBuffer.wrap(buffer, off, len);
         int end = off + len;
         while (dst.position() < end) {
             dst.limit(dst.position() + Math.min(end - dst.position(), MAX_TRANSFER_SIZE));
-            if (channel.read(dst, pos + (dst.position() - off)) < 0) throw new EOFException();
+            if (channel.read(dst, pos + (dst.position() - off)) < 0) {
+                // a sparse write can position the buffer past the file's end;
+                // the gap between disk EOF and memoryPos reads as zeroes.
+                if (zeroFillEof) {
+                    Arrays.fill(buffer, dst.position(), end, (byte) 0);
+                    return;
+                }
+                throw new EOFException();
+            }
         }
     }
 
@@ -253,7 +262,7 @@ public class RandomAccessBufferedFile implements DataOutput, DataInput, AutoClos
         if (this.filePos < this.memoryPos) {
             // compare as longs, because the buffer can be more than 2 GiB away
             int sizeBeforeMem = (int) Math.min(this.memoryPos - this.filePos, (long) buffer.length);
-            readFromFile(this.filePos, buffer, 0, sizeBeforeMem);
+            readFromFile(this.filePos, buffer, 0, sizeBeforeMem, this.memory.size() > 0);
             pos += sizeBeforeMem;
             this.filePos += sizeBeforeMem;
         }
@@ -274,7 +283,7 @@ public class RandomAccessBufferedFile implements DataOutput, DataInput, AutoClos
         // read from the disk -- after the in-memory buffer
         if (this.filePos >= this.memoryPos + this.memory.size()) {
             int sizeAfterMem = (int) (buffer.length - pos);
-            readFromFile(this.filePos, buffer, pos, sizeAfterMem);
+            readFromFile(this.filePos, buffer, pos, sizeAfterMem, false);
             pos += sizeAfterMem;
             this.filePos += sizeAfterMem;
         }

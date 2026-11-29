@@ -211,9 +211,7 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
                     valueSize += 1;
                 }
 
-                // add one to get past the tag byte
-                var startPosition = slotPtr.position() + 1;
-                return new Reader(this, valueSize, startPosition, 0);
+                return new Reader(this, valueSize, 0, 0, bytes);
             }
             default -> throw new Database.UnexpectedTagException();
         }
@@ -271,12 +269,18 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
         long size;
         long startPosition;
         long relativePosition;
+        byte[] shortBytes;
 
         public Reader(ReadCursor parent, long size, long startPosition, long relativePosition) {
+            this(parent, size, startPosition, relativePosition, null);
+        }
+
+        Reader(ReadCursor parent, long size, long startPosition, long relativePosition, byte[] shortBytes) {
             this.parent = parent;
             this.size = size;
             this.startPosition = startPosition;
             this.relativePosition = relativePosition;
+            this.shortBytes = shortBytes;
         }
 
         @Override
@@ -291,11 +295,15 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
         @Override
         public int read(byte[] buffer) throws IOException {
             if (this.size < this.relativePosition) throw new Database.EndOfStreamException();
-            this.parent.db.core.seek(this.startPosition + this.relativePosition);
-            var readSize = Math.min(buffer.length, (int) (this.size - this.relativePosition));
+            var readSize = (int) Math.min((long) buffer.length, this.size - this.relativePosition);
             if (readSize == 0) return -1;
-            var reader = this.parent.db.core.reader();
-            reader.readFully(buffer, 0, readSize);
+            if (this.shortBytes != null) {
+                System.arraycopy(this.shortBytes, (int) this.relativePosition, buffer, 0, readSize);
+            } else {
+                this.parent.db.core.seek(this.startPosition + this.relativePosition);
+                var reader = this.parent.db.core.reader();
+                reader.readFully(buffer, 0, readSize);
+            }
             this.relativePosition += readSize;
             return readSize;
         }
@@ -315,9 +323,13 @@ public class ReadCursor implements Slotted, Iterable<ReadCursor> {
 
         public void readFully(byte[] buffer) throws IOException {
             if (this.size < this.relativePosition || this.size - this.relativePosition < buffer.length) throw new Database.EndOfStreamException();
-            this.parent.db.core.seek(this.startPosition + this.relativePosition);
-            var reader = this.parent.db.core.reader();
-            reader.readFully(buffer);
+            if (this.shortBytes != null) {
+                System.arraycopy(this.shortBytes, (int) this.relativePosition, buffer, 0, buffer.length);
+            } else {
+                this.parent.db.core.seek(this.startPosition + this.relativePosition);
+                var reader = this.parent.db.core.reader();
+                reader.readFully(buffer);
+            }
             this.relativePosition += buffer.length;
         }
 
