@@ -103,7 +103,11 @@ public class ReadSortedMap implements Slotted, Iterable<ReadCursor> {
     // number of keys strictly less than key (the inverse of getIndexKeyValuePair)
     public long rank(byte[] key) throws IOException {
         var slotPtr = this.cursor.resolved();
-        if (slotPtr.slot().tag() == Tag.NONE) return 0;
+        switch (slotPtr.slot().tag()) {
+            case NONE -> { return 0; }
+            case SORTED_MAP, SORTED_SET -> {}
+            default -> throw new Database.UnexpectedTagException();
+        }
         this.cursor.db.core.seek(slotPtr.slot().value());
         var reader = this.cursor.db.core.reader();
         var headerBytes = new byte[Database.BTreeHeader.length];

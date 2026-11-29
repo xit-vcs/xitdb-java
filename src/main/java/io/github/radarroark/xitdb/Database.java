@@ -1348,6 +1348,8 @@ public class Database {
             var headerBytes = new byte[BTreeHeader.length];
             reader.readFully(headerBytes);
             var header = BTreeHeader.fromBytes(headerBytes);
+            if (header.size() == Long.MAX_VALUE) throw new OverflowException();
+            var newSize = header.size() + 1;
 
             var result = db.btreeInsert(header.rootPtr(), header.size(), frozenAt, 0);
             var newRootPtr = db.btreeGrowRoot(result);
@@ -1356,7 +1358,7 @@ public class Database {
             // the rest of the path leaves the tree and header consistent
             var writer = db.core.writer();
             db.core.seek(headerPtr);
-            writer.write(new BTreeHeader(newRootPtr, header.size() + 1).toBytes());
+            writer.write(new BTreeHeader(newRootPtr, newSize).toBytes());
 
             // fill in the value via the rest of the path
             return db.readSlotPointer(writeMode, path, pathI + 1, new SlotPointer(result.valuePosition(), new Slot()), frozenAt);
@@ -1416,6 +1418,8 @@ public class Database {
             var headerBytesB = new byte[BTreeHeader.length];
             reader.readFully(headerBytesB);
             var headerB = BTreeHeader.fromBytes(headerBytesB);
+            if (headerA.size() > Long.MAX_VALUE - headerB.size()) throw new OverflowException();
+            var newSize = headerA.size() + headerB.size();
 
             // the join result shares subtrees with both operands (and the second
             // operand stays live), so freeze everything created so far: later in-place
@@ -1428,7 +1432,7 @@ public class Database {
             // a failure there leaves the tree and header consistent
             var writer = db.core.writer();
             db.core.seek(headerPtr);
-            writer.write(new BTreeHeader(newRootPtr, headerA.size() + headerB.size()).toBytes());
+            writer.write(new BTreeHeader(newRootPtr, newSize).toBytes());
 
             return db.readSlotPointer(writeMode, path, pathI + 1, slotPtr, frozenAt);
         }
@@ -1447,6 +1451,8 @@ public class Database {
             var headerBytes = new byte[BTreeHeader.length];
             reader.readFully(headerBytes);
             var header = BTreeHeader.fromBytes(headerBytes);
+            if (header.size() == Long.MAX_VALUE) throw new OverflowException();
+            var newSize = header.size() + 1;
 
             var index = this.index();
             if (index >= header.size() || index < -header.size()) {
@@ -1461,7 +1467,7 @@ public class Database {
             // the rest of the path leaves the tree and header consistent
             var writer = db.core.writer();
             db.core.seek(headerPtr);
-            writer.write(new BTreeHeader(newRootPtr, header.size() + 1).toBytes());
+            writer.write(new BTreeHeader(newRootPtr, newSize).toBytes());
 
             return db.readSlotPointer(writeMode, path, pathI + 1, new SlotPointer(result.valuePosition(), new Slot()), frozenAt);
         }
@@ -1597,7 +1603,7 @@ public class Database {
             if (writeMode == WriteMode.READ_WRITE) slotPtr = db.copyCollectionIfFrozen(slotPtr, new HashMapInit(counted, slotPtr.slot().tag() == Tag.HASH_SET || slotPtr.slot().tag() == Tag.COUNTED_HASH_SET), frozenAt);
             long indexPos = counted ? slotPtr.slot().value() + 8 : slotPtr.slot().value();
 
-            var res = db.readMapSlot(indexPos, db.checkHash(this.target()), (byte)0, writeMode, this.target(), frozenAt);
+            var res = db.readMapSlot(indexPos, db.checkHash(this.target()), 0, writeMode, this.target(), frozenAt);
 
             if (writeMode == WriteMode.READ_WRITE && counted && res.isEmpty()) {
                 var reader = db.core.reader();
@@ -1629,7 +1635,7 @@ public class Database {
 
             boolean keyFound = true;
             try {
-                db.removeMapSlot(indexPos, db.checkHash(this.hash()), (byte)0, frozenAt);
+                db.removeMapSlot(indexPos, db.checkHash(this.hash()), 0, frozenAt);
             } catch (KeyNotFoundException e) {
                 keyFound = false;
             }
@@ -1950,13 +1956,14 @@ public class Database {
     public static class InvalidBTreeNodeKindException extends DatabaseException {}
     public static class InvalidRangeException extends DatabaseException {}
     public static class TargetNotEmptyException extends DatabaseException {}
+    public static class OverflowException extends DatabaseException {}
 
     // hash_map
 
     public static record HashMapGetResult(SlotPointer slotPtr, boolean isEmpty) {}
 
-    private HashMapGetResult readMapSlot(long indexPos, byte[] keyHash, byte keyOffset, WriteMode writeMode, HashMapGetTarget target, long frozenAt) throws IOException {
-        if (keyOffset > (this.header.hashSize() * 8) / BIT_COUNT) {
+    private HashMapGetResult readMapSlot(long indexPos, byte[] keyHash, int keyOffset, WriteMode writeMode, HashMapGetTarget target, long frozenAt) throws IOException {
+        if (keyOffset >= (this.header.hashSize() * 8) / BIT_COUNT) {
             throw new KeyOffsetExceededException();
         }
 
@@ -2015,7 +2022,7 @@ public class Database {
                         this.core.writer().write(new Slot(nextPtr, Tag.INDEX).toBytes());
                     }
                 }
-                return readMapSlot(nextPtr, keyHash, (byte) (keyOffset + 1), writeMode, target, frozenAt);
+                return readMapSlot(nextPtr, keyHash, keyOffset + 1, writeMode, target, frozenAt);
             }
             case KV_PAIR -> {
                 this.core.seek(ptr);
@@ -2081,7 +2088,7 @@ public class Database {
                             writer.write(new byte[INDEX_BLOCK_SIZE]);
                             this.core.seek(nextIndexPos + (Slot.length * nextI));
                             writer.write(slot.toBytes());
-                            var res = readMapSlot(nextIndexPos, keyHash, (byte) (keyOffset + 1), writeMode, target, frozenAt);
+                            var res = readMapSlot(nextIndexPos, keyHash, keyOffset + 1, writeMode, target, frozenAt);
                             this.core.seek(slotPos);
                             writer.write(new Slot(nextIndexPos, Tag.INDEX).toBytes());
                             return res;
@@ -2094,8 +2101,8 @@ public class Database {
         }
     }
 
-    private Slot removeMapSlot(long indexPos, byte[] keyHash, byte keyOffset, long frozenAt) throws IOException {
-        if (keyOffset > (this.header.hashSize() * 8) / BIT_COUNT) {
+    private Slot removeMapSlot(long indexPos, byte[] keyHash, int keyOffset, long frozenAt) throws IOException {
+        if (keyOffset >= (this.header.hashSize() * 8) / BIT_COUNT) {
             throw new KeyOffsetExceededException();
         }
 
@@ -2122,7 +2129,7 @@ public class Database {
         // get the slot that will replace the current slot
         var nextSlot = switch (slot.tag()) {
             case NONE -> throw new KeyNotFoundException();
-            case INDEX -> removeMapSlot(slot.value(), keyHash, (byte) (keyOffset + 1), frozenAt);
+            case INDEX -> removeMapSlot(slot.value(), keyHash, keyOffset + 1, frozenAt);
             case KV_PAIR -> {
                 this.core.seek(slot.value());
                 var kvPairBytes = new byte[KeyValuePair.length(this.header.hashSize())];
@@ -2195,7 +2202,7 @@ public class Database {
         if (kindInt >= BTreeNodeKind.values().length) throw new InvalidBTreeNodeKindException();
         var kind = BTreeNodeKind.values()[kindInt];
         var num = headerBytes[1] & 0xFF;
-        if (num > BTREE_SLOT_COUNT) throw new InvalidBTreeNodeException();
+        if (num > BTREE_SLOT_COUNT || (kind == BTreeNodeKind.BRANCH && num == 0)) throw new InvalidBTreeNodeException();
         var node = new BTreeNode(kind, num);
         switch (kind) {
             case LEAF -> {
@@ -2307,7 +2314,7 @@ public class Database {
             if (kindInt >= BTreeNodeKind.values().length) throw new InvalidBTreeNodeKindException();
             var kind = BTreeNodeKind.values()[kindInt];
             var num = block[1] & 0xFF;
-            if (num > BTREE_SLOT_COUNT) throw new InvalidBTreeNodeException();
+            if (num > BTREE_SLOT_COUNT || (kind == BTreeNodeKind.BRANCH && num == 0)) throw new InvalidBTreeNodeException();
             if (kind == BTreeNodeKind.BRANCH && size < branchBlockSize) throw new EndOfStreamException();
 
             int i = 0;
@@ -2852,7 +2859,7 @@ public class Database {
         if (kindInt >= BTreeNodeKind.values().length) throw new InvalidBTreeNodeKindException();
         var kind = BTreeNodeKind.values()[kindInt];
         var num = headerBytes[1] & 0xFF;
-        if (num > BTREE_SLOT_COUNT) throw new InvalidBTreeNodeException();
+        if (num > BTREE_SLOT_COUNT || (kind == BTreeNodeKind.BRANCH && num == 0)) throw new InvalidBTreeNodeException();
         var node = new SortedNode(kind, num);
         switch (kind) {
             case LEAF -> {
@@ -3223,7 +3230,7 @@ public class Database {
                 System.arraycopy(counts, 0, left.counts, 0, leftN);
                 var right = new SortedNode(BTreeNodeKind.BRANCH, rightN);
                 System.arraycopy(children, leftN, right.children, 0, rightN);
-                System.arraycopy(separators, leftN, right.separators, 0, rightN);
+                System.arraycopy(separators, leftN + 1, right.separators, 1, rightN - 1);
                 System.arraycopy(counts, leftN, right.counts, 0, rightN);
                 var separator = separators[leftN];
                 var leftPtr = sortedWriteNode(left, nodePtr, frozenAt);
@@ -3519,7 +3526,7 @@ public class Database {
             if (kindInt >= BTreeNodeKind.values().length) throw new InvalidBTreeNodeKindException();
             var kind = BTreeNodeKind.values()[kindInt];
             var num = nodeHeader[1] & 0xFF;
-            if (num > BTREE_SLOT_COUNT) throw new InvalidBTreeNodeException();
+            if (num > BTREE_SLOT_COUNT || (kind == BTreeNodeKind.BRANCH && num == 0)) throw new InvalidBTreeNodeException();
 
             return switch (kind) {
                 case LEAF -> visitObject(nodeOffset, BTREE_LEAF_BLOCK_SIZE,
@@ -3607,7 +3614,7 @@ public class Database {
             if (kindInt >= BTreeNodeKind.values().length) throw new InvalidBTreeNodeKindException();
             var kind = BTreeNodeKind.values()[kindInt];
             var num = nodeHeader[1] & 0xFF;
-            if (num > BTREE_SLOT_COUNT) throw new InvalidBTreeNodeException();
+            if (num > BTREE_SLOT_COUNT || (kind == BTreeNodeKind.BRANCH && num == 0)) throw new InvalidBTreeNodeException();
 
             return switch (kind) {
                 case LEAF -> visitObject(nodeOffset, SORTED_LEAF_BLOCK_SIZE,
